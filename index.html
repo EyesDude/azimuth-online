@@ -1,0 +1,698 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Azimuth perception task</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/jspsych@7.3.4/css/jspsych.css"
+    />
+    <script src="https://unpkg.com/jspsych@7.3.4"></script>
+    <script src="https://unpkg.com/@jspsych/plugin-html-keyboard-response@1.1.3"></script>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: Arial, Helvetica, sans-serif;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        background: #fff;
+      }
+
+      .jspsych-content {
+        max-width: 760px;
+      }
+
+      .instructions {
+        line-height: 1.55;
+        text-align: left;
+      }
+
+      .instructions h1,
+      .completion h1 {
+        text-align: center;
+      }
+
+      .action-button {
+        margin: 0.5rem;
+        padding: 0.7rem 1.1rem;
+        font-size: 1rem;
+        cursor: pointer;
+      }
+
+      #azimuth-canvas {
+        display: block;
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100vh;
+        cursor: none;
+        touch-action: none;
+      }
+
+      .completion {
+        line-height: 1.5;
+      }
+
+      #upload-status {
+        min-height: 1.5em;
+        font-weight: bold;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="experiment-root"></main>
+    <script>
+      "use strict";
+
+      const CONFIG = Object.freeze({
+        supabaseUrl: "https://gsbnprqbukxezkxyidjp.supabase.co",
+        supabaseTable: "azimuth_trials",
+        // The publishable key identifies the project; the legacy anon JWT selects the anon role.
+        // Never use a secret or service_role key in this browser page.
+        supabasePublishableKey: "sb_publishable_voG0DbC23ZQS8yMIA194CQ_5BJDdTcO",
+        supabaseAnonJwt: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdzYm5wcnFidWt4ZXpreHlpZGpwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzODc3MTksImV4cCI6MjExMTk2MzcxOX0.CKAfoaMl50D6LDPI3mFFrl_b3NFiFOB6vWAvn1CrfT0",
+        prolificCompletionCode: "PASTE_PROLIFIC_COMPLETION_CODE_HERE",
+        gamma: 2.2,
+        defaultContrast: 1,
+      });
+
+      const ADAPTIVE_TRIALS = 90;
+      const CATCH_TRIALS = 10;
+      const TRIAL_COUNT = ADAPTIVE_TRIALS + CATCH_TRIALS;
+      const STIMULUS_MS = 750;
+      const ISI_MS = 150;
+      const DOT_RADIUS_PX = 95;
+      const DOT_DIAMETER_PX = 10;
+      const TONE_SAMPLE_COUNT = 375;
+      const CORRECT_TONE_SAMPLE_RATE = 2000;
+      const INCORRECT_TONE_SAMPLE_RATE = 20000;
+      const STIMULUS_DOMAIN = Array.from({ length: 44 }, (_, i) => (i + 1) / 100);
+      const COLOR_PALETTE = [
+        [0, 0, 0],
+        [0, 0, 1],
+        [1, 0, 0],
+        [0, 1, 1],
+        [1, 0, 1],
+        [1, 1, 0],
+        [1, 1, 1],
+      ];
+      const QUEST_PSI = STIMULUS_DOMAIN.map((threshold) => ({
+        threshold,
+        slope: 300,
+        guess: 0.5,
+        lapse: 0.01,
+      }));
+
+      const query = new URLSearchParams(window.location.search);
+      const contrast = Number(query.get("contrast") ?? CONFIG.defaultContrast);
+      const prolificParameter = (name) => query.get(name)?.trim() || null;
+      const prolific = {
+        prolific_pid: prolificParameter("PROLIFIC_PID"),
+        study_id: prolificParameter("STUDY_ID"),
+        session_id: prolificParameter("SESSION_ID"),
+      };
+      const missingProlificParams = Object.values(prolific).some((value) => !value);
+
+      if (!Number.isFinite(contrast) || contrast < 0 || contrast > 1) {
+        document.getElementById("experiment-root").textContent =
+          "Invalid contrast setting. Use a value from 0 to 1 in the contrast URL parameter.";
+        throw new Error("Contrast must be between 0 and 1.");
+      }
+
+      function makeQuestTrack() {
+        const likelihoods = STIMULUS_DOMAIN.map((stimulus) =>
+          QUEST_PSI.map((psi) => {
+            const p1 =
+              psi.lapse -
+              (psi.guess + psi.lapse - 1) *
+                Math.exp(-Math.pow(10, (psi.slope * (stimulus - psi.threshold)) / 20));
+            return [p1, 1 - p1];
+          }),
+        );
+
+        return {
+          posterior: Array(QUEST_PSI.length).fill(1 / QUEST_PSI.length),
+          likelihoods,
+        };
+      }
+
+      function entropy(probabilities) {
+        let value = 0;
+        for (const probability of probabilities) {
+          if (probability > 0) value -= probability * Math.log2(probability);
+        }
+        return value;
+      }
+
+      function questQuery(track) {
+        let bestIndex = 0;
+        let bestExpectedEntropy = Infinity;
+
+        for (let stimulusIndex = 0; stimulusIndex < STIMULUS_DOMAIN.length; stimulusIndex += 1) {
+          let expectedEntropy = 0;
+          for (let outcomeIndex = 0; outcomeIndex < 2; outcomeIndex += 1) {
+            const weightedLikelihood = track.likelihoods[stimulusIndex].map(
+              (outcomes, hypothesisIndex) =>
+                track.posterior[hypothesisIndex] * outcomes[outcomeIndex],
+            );
+            const outcomeProbability = weightedLikelihood.reduce((sum, p) => sum + p, 0);
+            if (outcomeProbability > 0) {
+              const nextPosterior = weightedLikelihood.map((p) => p / outcomeProbability);
+              expectedEntropy += outcomeProbability * entropy(nextPosterior);
+            }
+          }
+          if (expectedEntropy < bestExpectedEntropy) {
+            bestExpectedEntropy = expectedEntropy;
+            bestIndex = stimulusIndex;
+          }
+        }
+
+        return bestIndex;
+      }
+
+      function questUpdate(track, stimulusIndex, outcomeIndex) {
+        const unnormalized = track.posterior.map(
+          (probability, hypothesisIndex) =>
+            probability * track.likelihoods[stimulusIndex][hypothesisIndex][outcomeIndex],
+        );
+        const total = unnormalized.reduce((sum, probability) => sum + probability, 0);
+        if (!(total > 0)) throw new Error("QUEST+ posterior could not be normalized.");
+        track.posterior = unnormalized.map((probability) => probability / total);
+      }
+
+      function shuffledTrialConditions() {
+        const conditions = [
+          ...Array(ADAPTIVE_TRIALS).fill(1),
+          ...Array(CATCH_TRIALS).fill(3),
+        ];
+        for (let i = conditions.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [conditions[i], conditions[j]] = [conditions[j], conditions[i]];
+        }
+        return conditions;
+      }
+
+      function angleOnScreen(x, y, centerX, centerY) {
+        return (Math.atan2(centerY - y, x - centerX) * 180) / Math.PI;
+      }
+
+      function wrapAngle(angle) {
+        return ((angle % 360) + 360) % 360;
+      }
+
+      function correctedColor(rgb) {
+        const channel = (value) => {
+          const linear = contrast * (value - 0.5) + 0.5;
+          return Math.round(255 * Math.pow(linear, 1 / CONFIG.gamma));
+        };
+        return `rgb(${rgb.map(channel).join(",")})`;
+      }
+
+      function tone(frequency, durationSeconds) {
+        try {
+          const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+          if (!AudioContextClass) return;
+          const context = tone.context || (tone.context = new AudioContextClass());
+          if (context.state === "suspended") void context.resume();
+          const oscillator = context.createOscillator();
+          const gain = context.createGain();
+          oscillator.frequency.value = frequency;
+          gain.gain.value = 0.2;
+          oscillator.connect(gain);
+          gain.connect(context.destination);
+          oscillator.start();
+          oscillator.stop(context.currentTime + durationSeconds);
+        } catch (error) {
+          console.warn("Audio feedback is unavailable in this browser.", error);
+        }
+      }
+
+      function downloadCsv() {
+        const csv = jsPsych.data.get().csv();
+        const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `azimuth-${prolific.prolific_pid || "participant"}.csv`;
+        link.click();
+        URL.revokeObjectURL(url);
+      }
+
+      function completionUrl() {
+        const code = CONFIG.prolificCompletionCode;
+        if (!code || code.startsWith("PASTE_")) return null;
+        return `https://app.prolific.com/submissions/complete?cc=${encodeURIComponent(code)}`;
+      }
+
+      const questTrack = makeQuestTrack();
+      const conditions = shuffledTrialConditions();
+      const uploadedTrials = [];
+      let experimentAborted = false;
+      let lastUploadError = null;
+      let uploadMayAlreadyExist = false;
+      const jsPsych = initJsPsych({
+        on_finish: () => {
+          if (lastUploadError) {
+            console.error("Experiment data upload failed:", lastUploadError);
+          }
+        },
+      });
+
+      jsPsych.data.addProperties({
+        prolific_pid: prolific.prolific_pid,
+        study_id: prolific.study_id,
+        session_id: prolific.session_id,
+        contrast,
+        gamma: CONFIG.gamma,
+      });
+
+      const timeline = [
+        {
+          type: jsPsychHtmlKeyboardResponse,
+          choices: "NO_KEYS",
+          stimulus: `
+            <section class="instructions">
+              <h1>Azimuth perception task</h1>
+              <p>
+                This task shows two colored dots around a central fixation point.
+                After they disappear, move the mouse and click within the smaller
+                angle between the two dots.
+              </p>
+              <p>
+                A low tone indicates a response classified as correct. A brief,
+                higher-pitched tone indicates an incorrect response. Keep your
+                eyes on the center while the dots are shown.
+              </p>
+              <p>
+                There are ${TRIAL_COUNT} trials. You can repeat a trial by moving the mouse
+                and pressing any key other than <kbd>e</kbd>. Press <kbd>e</kbd>
+                after moving the mouse to end the task early.
+              </p>
+              <p>
+                Use a desktop or laptop with a mouse. Please continue only after
+                reading the participant information and consent materials
+                supplied for this study.
+              </p>
+              <p id="configuration-warning" role="status" style="color:#a00000"></p>
+              <p style="text-align:center">
+                <button id="start-task" class="action-button" type="button">
+                  Start
+                </button>
+                <br />You can also press the space bar.
+              </p>
+            </section>`,
+          on_load: () => {
+            const missingSupabaseConfig =
+              !CONFIG.supabasePublishableKey ||
+              CONFIG.supabasePublishableKey.startsWith("PASTE_") ||
+              !CONFIG.supabaseAnonJwt ||
+              CONFIG.supabaseAnonJwt.startsWith("PASTE_");
+            const missingCompletionCode =
+              !CONFIG.prolificCompletionCode ||
+              CONFIG.prolificCompletionCode.startsWith("PASTE_");
+            const warnings = [];
+            if (missingSupabaseConfig) {
+              warnings.push(
+                "Add the Supabase publishable key and legacy anon JWT before testing data uploads.",
+              );
+            }
+            if (missingProlificParams) {
+              warnings.push(
+                "Open this task from its Prolific study link; participant, study, and session IDs are required to save linked responses.",
+              );
+            }
+            if (missingCompletionCode) {
+              warnings.push(
+                "Testing is fine without a Prolific completion code; add it before live recruitment. The page will not automatically redirect to Prolific.",
+              );
+            }
+            if (warnings.length > 0) {
+              document.getElementById("configuration-warning").textContent =
+                warnings.join(" ");
+            }
+            const startButton = document.getElementById("start-task");
+            const canStart = !missingSupabaseConfig && !missingProlificParams;
+            startButton.disabled = !canStart;
+            const beginTask = () => {
+              if (!canStart) return;
+              window.removeEventListener("keydown", onStartKey);
+              jsPsych.finishTrial();
+            };
+            const onStartKey = (event) => {
+              if (event.code === "Space" && canStart) {
+                event.preventDefault();
+                beginTask();
+              }
+            };
+            startButton.addEventListener("click", beginTask);
+            window.addEventListener("keydown", onStartKey);
+          },
+        },
+      ];
+
+      for (let trialIndex = 0; trialIndex < TRIAL_COUNT; trialIndex += 1) {
+        const condition = conditions[trialIndex];
+        timeline.push({
+          conditional_function: () => !experimentAborted,
+          timeline: [
+            {
+              type: jsPsychHtmlKeyboardResponse,
+              choices: "NO_KEYS",
+              response_ends_trial: false,
+              stimulus: '<canvas id="azimuth-canvas" aria-label="Azimuth stimulus"></canvas>',
+              data: { trial: trialIndex + 1, condition },
+              on_load: () => {
+            const canvas = document.getElementById("azimuth-canvas");
+            const context = canvas.getContext("2d");
+            const pixelRatio = window.devicePixelRatio || 1;
+            const width = window.innerWidth;
+            const height = window.innerHeight;
+            canvas.width = Math.round(width * pixelRatio);
+            canvas.height = Math.round(height * pixelRatio);
+            context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+
+            const centerX = width / 2;
+            const centerY = height / 2;
+            const trackIndex = 0;
+            const stimulusIndex = condition < 3 ? questQuery(questTrack) : null;
+            const threshold = stimulusIndex === null ? null : STIMULUS_DOMAIN[stimulusIndex];
+            const azimuth1 = Math.random() * 360;
+            const correctDirection = Math.random() < 0.5 ? -1 : 1;
+            const separationOffset =
+              condition < 3 ? Math.exp(10 * threshold) : 20;
+            const azimuth2 = azimuth1 + correctDirection * separationOffset + 180;
+            const eccentricity = DOT_RADIUS_PX;
+            const color = correctedColor(
+              COLOR_PALETTE[Math.floor(Math.random() * COLOR_PALETTE.length)],
+            );
+            let attemptNumber = 0;
+            let isFinished = false;
+
+            function drawFixation() {
+              context.fillStyle = `rgb(${Math.round(255 * Math.pow(0.5, 1 / CONFIG.gamma))},${Math.round(255 * Math.pow(0.5, 1 / CONFIG.gamma))},${Math.round(255 * Math.pow(0.5, 1 / CONFIG.gamma))})`;
+              context.fillRect(0, 0, width, height);
+              context.fillStyle = "white";
+              context.beginPath();
+              context.arc(centerX, centerY, 2, 0, 2 * Math.PI);
+              context.fill();
+            }
+
+            function drawStimulus() {
+              drawFixation();
+              for (const angle of [azimuth1, azimuth2]) {
+                const radians = (angle * Math.PI) / 180;
+                const x = centerX + eccentricity * Math.cos(radians);
+                const y = centerY - eccentricity * Math.sin(radians);
+                context.fillStyle = color;
+                context.beginPath();
+                context.arc(x, y, DOT_DIAMETER_PX / 2, 0, 2 * Math.PI);
+                context.fill();
+              }
+            }
+
+            function startAttempt() {
+              attemptNumber += 1;
+              let responsePhase = false;
+              let mouseMoved = false;
+              let attemptDone = false;
+              let stimulusTimer;
+              let responseTimer;
+
+              const removeHandlers = () => {
+                canvas.removeEventListener("pointermove", onPointerMove);
+                canvas.removeEventListener("pointerdown", onPointerDown);
+                window.removeEventListener("keydown", onKeyDown);
+                window.clearTimeout(stimulusTimer);
+                window.clearTimeout(responseTimer);
+              };
+
+              const endAttempt = (responseData) => {
+                if (attemptDone || isFinished) return;
+                attemptDone = true;
+                removeHandlers();
+                if (responseData.repeat) {
+                  startAttempt();
+                  return;
+                }
+                if (responseData.aborted) {
+                  experimentAborted = true;
+                  isFinished = true;
+                  jsPsych.finishTrial({
+                    aborted: true,
+                    trial: trialIndex + 1,
+                    condition,
+                    repeat_count: attemptNumber - 1,
+                  });
+                  return;
+                }
+
+                isFinished = true;
+                const clickedAngle = wrapAngle(
+                  angleOnScreen(
+                    responseData.x,
+                    responseData.y,
+                    centerX,
+                    centerY,
+                  ),
+                );
+                const unwrappedClick =
+                  clickedAngle < azimuth1 ? clickedAngle + 360 : clickedAngle;
+                const withinOrderedArc =
+                  unwrappedClick > azimuth1 && unwrappedClick < azimuth2;
+                const response =
+                  (correctDirection < 0 ? withinOrderedArc : !withinOrderedArc)
+                    ? 1
+                    : -1;
+                const outcomeIndex = response === 1 ? 1 : 0;
+                const rt = Math.max(0, performance.now() - responseStartedAt);
+
+                const sampleRate =
+                  response === 1
+                    ? CORRECT_TONE_SAMPLE_RATE
+                    : INCORRECT_TONE_SAMPLE_RATE;
+                // MATLAB's sin(1:375) at each sample rate has pitch Fs/(2*pi).
+                tone(
+                  sampleRate / (2 * Math.PI),
+                  TONE_SAMPLE_COUNT / sampleRate,
+                );
+                if (condition < 3) questUpdate(questTrack, stimulusIndex, outcomeIndex);
+                jsPsych.finishTrial({
+                  trial: trialIndex + 1,
+                  condition,
+                  eccentricity_level: trackIndex + 1,
+                  azimuth1_deg: azimuth1,
+                  azimuth2_deg: azimuth2,
+                  adaptive_threshold: threshold,
+                  contrast,
+                  gamma: CONFIG.gamma,
+                  response,
+                  response_angle_deg: clickedAngle,
+                  rt_ms: rt,
+                  repeat_count: attemptNumber - 1,
+                  aborted: false,
+                });
+              };
+
+              function onPointerMove() {
+                if (!responsePhase) return;
+                mouseMoved = true;
+                canvas.style.cursor = "default";
+              }
+
+              function onPointerDown(event) {
+                if (!responsePhase || !mouseMoved) return;
+                event.preventDefault();
+                endAttempt({
+                  x: event.clientX,
+                  y: event.clientY,
+                });
+              }
+
+              function onKeyDown(event) {
+                if (!responsePhase || !mouseMoved) return;
+                event.preventDefault();
+                if (event.key.toLowerCase() === "e") {
+                  endAttempt({ aborted: true });
+                } else {
+                  endAttempt({ repeat: true });
+                }
+              }
+
+              canvas.addEventListener("pointermove", onPointerMove);
+              canvas.addEventListener("pointerdown", onPointerDown);
+              window.addEventListener("keydown", onKeyDown);
+              canvas.style.cursor = "none";
+              drawFixation();
+              stimulusTimer = window.setTimeout(() => {
+                drawStimulus();
+                responseTimer = window.setTimeout(() => {
+                  drawFixation();
+                  responsePhase = true;
+                  responseStartedAt = performance.now();
+                }, STIMULUS_MS);
+              }, ISI_MS);
+            }
+
+            let responseStartedAt = 0;
+            startAttempt();
+              },
+              on_finish: (data) => {
+                if (data.aborted) return;
+                const row = {
+                  prolific_pid: prolific.prolific_pid,
+                  study_id: prolific.study_id,
+                  session_id: prolific.session_id,
+                  trial: data.trial,
+                  condition: data.condition,
+                  eccentricity_level: data.eccentricity_level,
+                  azimuth1_deg: data.azimuth1_deg,
+                  azimuth2_deg: data.azimuth2_deg,
+                  adaptive_threshold: data.adaptive_threshold,
+                  contrast: data.contrast,
+                  gamma: data.gamma,
+                  response: data.response,
+                  response_angle_deg: data.response_angle_deg,
+                  rt_ms: data.rt_ms,
+                  repeat_count: data.repeat_count,
+                };
+                uploadedTrials.push(row);
+              },
+            },
+          ],
+        });
+      }
+
+      timeline.push({
+        type: jsPsychHtmlKeyboardResponse,
+        choices: "NO_KEYS",
+        stimulus: `
+          <section class="completion">
+            <h1 id="task-status-heading">Task complete</h1>
+            <p id="upload-status" role="status">Uploading your responses…</p>
+            <button id="retry-upload" class="action-button" type="button" hidden>
+              Retry upload
+            </button>
+            <button id="download-data" class="action-button" type="button">
+              Download a CSV copy
+            </button>
+            <p id="prolific-return"></p>
+            <button id="finish-task" class="action-button" type="button">
+              Finish / return to Prolific
+            </button>
+          </section>`,
+        on_load: () => {
+          if (experimentAborted) {
+            document.getElementById("task-status-heading").textContent = "Task ended";
+          }
+          const status = document.getElementById("upload-status");
+          const retryButton = document.getElementById("retry-upload");
+          const finishButton = document.getElementById("finish-task");
+          const prolificReturn = document.getElementById("prolific-return");
+          const redirectUrl = completionUrl();
+          finishButton.disabled = true;
+
+          if (redirectUrl) {
+            const link = document.createElement("a");
+            link.href = redirectUrl;
+            link.textContent = "Return to Prolific";
+            prolificReturn.append("When ready, ", link, ".");
+          } else {
+            prolificReturn.textContent =
+              "Return to Prolific to complete your submission.";
+          }
+
+          async function uploadData() {
+            retryButton.hidden = true;
+            lastUploadError = null;
+            uploadMayAlreadyExist = false;
+            finishButton.disabled = true;
+            if (
+              !CONFIG.supabasePublishableKey ||
+              CONFIG.supabasePublishableKey.startsWith("PASTE_") ||
+              !CONFIG.supabaseAnonJwt ||
+              CONFIG.supabaseAnonJwt.startsWith("PASTE_")
+            ) {
+              lastUploadError =
+                "Supabase is not configured: add the project's publishable key and legacy anon JWT.";
+              status.textContent = `Upload not configured. ${lastUploadError}`;
+              retryButton.hidden = false;
+              finishButton.disabled = false;
+              return;
+            }
+            if (uploadedTrials.length === 0) {
+              status.textContent = "No completed trial responses to upload.";
+              finishButton.disabled = false;
+              return;
+            }
+
+            status.textContent = "Uploading your responses…";
+            try {
+              const response = await fetch(
+                `${CONFIG.supabaseUrl}/rest/v1/${encodeURIComponent(CONFIG.supabaseTable)}`,
+                {
+                  method: "POST",
+                  headers: {
+                    apikey: CONFIG.supabasePublishableKey,
+                    Authorization: `Bearer ${CONFIG.supabaseAnonJwt}`,
+                    "Content-Type": "application/json",
+                    Prefer: "return=minimal",
+                  },
+                  body: JSON.stringify(uploadedTrials),
+                },
+              );
+              if (!response.ok) {
+                const details = await response.text();
+                let responseError = null;
+                try {
+                  responseError = JSON.parse(details);
+                } catch (error) {
+                  if (!(error instanceof SyntaxError)) throw error;
+                }
+                if (responseError?.code === "23505") {
+                  uploadMayAlreadyExist = true;
+                  throw new Error("Supabase reports duplicate session/trial rows.");
+                }
+                throw new Error(`Supabase returned HTTP ${response.status}: ${details}`);
+              }
+              lastUploadError = null;
+              status.textContent = `Upload successful (${uploadedTrials.length} trial rows).`;
+              retryButton.hidden = true;
+              finishButton.disabled = false;
+            } catch (error) {
+              lastUploadError = error.message || String(error);
+              status.textContent = uploadMayAlreadyExist
+                ? `Upload not confirmed: ${lastUploadError} A previous attempt may already have saved the responses. Keep the CSV copy and ask the researcher to verify before retrying.`
+                : `Upload failed: ${lastUploadError} Download the CSV copy and notify the researcher; responses were not saved to the study database.`;
+              retryButton.hidden = false;
+              finishButton.disabled = false;
+            }
+          }
+
+          retryButton.addEventListener("click", uploadData);
+          document
+            .getElementById("download-data")
+            .addEventListener("click", downloadCsv);
+          finishButton.addEventListener("click", () => {
+            if (lastUploadError) {
+              status.textContent = uploadMayAlreadyExist
+                ? "The upload was not confirmed. Keep the CSV copy and ask the researcher to verify the database."
+                : "Responses were not uploaded. If you have not already, download the CSV copy and notify the researcher.";
+            }
+            jsPsych.finishTrial();
+            if (redirectUrl) window.location.assign(redirectUrl);
+          });
+
+          void uploadData();
+        },
+      });
+
+      jsPsych.run(timeline);
+    </script>
+  </body>
+</html>
